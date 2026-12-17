@@ -195,6 +195,18 @@ class ApiClientTest {
         }
 
         @Test
+        @DisplayName("🔑 409 — состояние словами платформы, как есть (предел ключей, 0.3.0); без слов — код")
+        void conflict() {
+            CliException limit = refusal(json(409,
+                    "{\"message\":\"Ключей 5 из 5 — чтобы войти на этом компьютере, отзови ненужный: hammerhall.io/settings/key\"}"));
+            assertThat(limit.getMessage())
+                    .isEqualTo("Ключей 5 из 5 — чтобы войти на этом компьютере, отзови ненужный: hammerhall.io/settings/key");
+            assertThat(limit.status()).isEqualTo(409);
+            assertThat(limit.kind()).isEqualTo(CliException.Kind.ERROR);
+            assertThat(refusal(json(409, "{}")).getMessage()).contains("409").contains("без объяснения");
+        }
+
+        @Test
         @DisplayName("429 без текста — срок с сервера, по-человечески; без срока — без числа")
         void tooManyWithoutText() {
             assertThat(refusal(json(429, "{}", "Retry-After", "600")).getMessage())

@@ -97,12 +97,14 @@ class MainTest {
     @DisplayName("ключ, оставшийся в кузнице от 0.1.x, переезжает при первой же команде")
     void migratesOnFirstUse() throws IOException {
         Files.writeString(world.forge.resolve(".hammerhall/config"), "token=old-k\n");
+        // Команда ходит на поддельную платформу (с 0.3.0 logout гасит ключ запросом,
+        // а настоящую платформу тест трогать не должен); ключ без api= лежал под
+        // боевым адресом — туда он и переезжает.
         world.platform(platform);
-        // Ключ лежал под боевым адресом — платформу по умолчанию и проверяем.
-        world.env.remove("HAMMERHALL_API");
         world.run("logout");
         assertThat(world.forge.resolve(".hammerhall/config")).doesNotExist();
-        assertThat(world.out()).contains("перенесён").contains("Ключ удалён");
+        assertThat(world.out()).contains("перенесён").contains("и так не выполнен");
+        assertThat(Files.readString(world.credentials())).contains("https://api.hammerhall.io=old-k");
     }
 
     @Test

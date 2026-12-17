@@ -8,9 +8,16 @@ import io.hammerhall.cli.Context;
 import io.hammerhall.cli.Credentials;
 import io.hammerhall.cli.Input;
 import io.hammerhall.cli.Json;
+import io.hammerhall.cli.Machine;
 import io.hammerhall.cli.Msg;
 
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -25,11 +32,23 @@ import java.util.regex.Pattern;
  * и затирается, но тело запроса неизбежно становится строкой — эта копия
  * живёт до сборки мусора; процесс живёт секунду, размен принят сознательно.
  *
- * <h3>Каждый вызов выпускает НОВЫЙ ключ, прежние продолжают работать</h3>
+ * <h3>🔴 Один компьютер — один ключ (0.3.0, доска 32)</h3>
  *
- * Вход на второй машине не отключает первую. Обратная сторона — лишний
- * прогон оставляет на сервере ключ, которым никто не пользуется: отозвать
- * его поштучно пока нечем. Смена пароля отзывает ВСЕ ключи разом.
+ * До 0.3.0 каждый вызов выпускал НОВЫЙ ключ, а прежний на сервере жил до
+ * конца срока: вход в трёх кузнях одного ноутбука тратил три ключа из
+ * трёх, и на работе войти было уже нельзя (владелец 17.12). Теперь:
+ * <ul>
+ *   <li>ключ на диске есть и платформа его принимает ({@code GET /auth/token})
+ *       — «этот компьютер уже вошёл», новый ключ НЕ выпускается: ключ и так
+ *       работает во всех кузнях;</li>
+ *   <li>{@code --again} — войти заново (другой аккаунт, ключ украден): в теле
+ *       входа едет номер и имя компьютера ({@link Machine}), и платформа гасит
+ *       прежний ключ этого компьютера сама;</li>
+ *   <li>{@code --token} — ключ из кабинета; прежний ключ этого компьютера
+ *       гасится запросом {@code DELETE /auth/token} — с ним самим.</li>
+ * </ul>
+ * Платформа старше доски 32 ({@code GET /auth/token} — 404 или 405) —
+ * проверка идёт по {@code GET /profile}, как в 0.2.0.
  *
  * <h3>🔴 Сначала сохранить, потом проверять (0.2.0)</h3>
  *
@@ -53,6 +72,13 @@ public final class LoginCommand implements Command {
     /** Печатаемый ASCII без пробелов — всё, что допустимо в значении заголовка. */
     private static final Pattern PRINTABLE_ASCII = Pattern.compile("[\\x21-\\x7E]+");
 
+    /** Срок ключа — датой, как в «Настройки → Ключ». */
+    private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("dd.MM.yyyy");
+
+    /** Новый ключ и сколько ключей этого компьютера платформа погасила. */
+    record Issued(String key, long replaced) {
+    }
+
     @Override
     public String name() {
         return "login";
@@ -60,7 +86,7 @@ public final class LoginCommand implements Command {
 
     @Override
     public Set<String> flags() {
-        return Set.of("--token");
+        return Set.of("--token", "--again");
     }
 
     @Override
@@ -68,23 +94,131 @@ public final class LoginCommand implements Command {
         if (!args.rest().isEmpty()) {
             throw new CliException(Msg.t("login.arg.rejected"));
         }
-        Console console = context.console();
-
-        String key = args.has("--token") ? pasted(context) : exchange(context);
-
-        // Ключи этой машины — до сохранения: ключ, оставшийся в кузнице
-        // от 0.1.x, переезжает или удаляется, и новый ляжет поверх.
+        // Ключи этой машины — до всего: ключ, оставшийся в кузнице от 0.1.x,
+        // переезжает сюда и тоже считается ключом этого компьютера.
         Credentials credentials = context.credentials();
-        credentials.save(context.platform(), key);
-        console.success(Msg.t("login.saved"));
-        console.dim("  " + credentials.file());
+        String previous = credentials.token(context.platform());
 
-        verify(context, key);
+        if (args.has("--token")) {
+            String key = pasted(context);
+            save(context, credentials, key);
+            revokePrevious(context, previous, key);
+            verify(context, key);
+            return 0;
+        }
+
+        if (previous != null && !args.has("--again") && alreadyIn(context, previous)) {
+            return 0;
+        }
+
+        Issued issued = exchange(context);
+        save(context, credentials, issued.key());
+        if (issued.replaced() > 0) {
+            context.console().success(Msg.t("login.replaced"));
+        } else {
+            // Платформа старше доски 32 или прежний ключ выпущен без номера
+            // компьютера (клиент 0.2.x) — погасить его самим.
+            revokePrevious(context, previous, issued.key());
+        }
+        verify(context, issued.key());
         return 0;
     }
 
-    /** Спросить почту и пароль, обменять их на ключ. */
-    private String exchange(Context context) {
+    private static void save(Context context, Credentials credentials, String key) {
+        credentials.save(context.platform(), key);
+        context.console().success(Msg.t("login.saved"));
+        context.console().dim("  " + credentials.file());
+    }
+
+    /**
+     * Ключ этого компьютера уже работает — сказать и не выпускать новый.
+     *
+     * @return {@code false} — ключ не принят (истёк, отозван): нужен обычный вход
+     */
+    private static boolean alreadyIn(Context context, String key) {
+        Console console = context.console();
+        try (ApiClient api = context.withToken(key)) {
+            console.success(alreadyText(api.get("auth", "token").body()));
+            console.dim(Msg.t("login.again.hint"));
+            return true;
+        } catch (CliException e) {
+            if (e.status() == 401) {
+                return false;
+            }
+            if (e.status() == 404 || e.status() == 405) {
+                return alreadyInByProfile(context, key);
+            }
+            throw checkFailed(e);
+        }
+    }
+
+    /** Платформа без {@code GET /auth/token}: проверить ключ, как 0.2.0, — профилем. */
+    private static boolean alreadyInByProfile(Context context, String key) {
+        try (ApiClient api = context.withToken(key)) {
+            api.get("profile");
+            context.console().success(Msg.t("login.already.plain"));
+            context.console().dim(Msg.t("login.again.hint"));
+            return true;
+        } catch (CliException e) {
+            if (e.status() == 401) {
+                return false;
+            }
+            throw checkFailed(e);
+        }
+    }
+
+    /** Связи нет или сбой у платформы — свои слова; отказ платформы (403, 426…) — её слова. */
+    private static CliException checkFailed(CliException e) {
+        if (e.status() == 0 || e.kind() != CliException.Kind.ERROR) {
+            return new CliException(Msg.t("login.check.failed", firstLine(e.getMessage())),
+                    e.kind() == CliException.Kind.ERROR ? CliException.Kind.UNAVAILABLE : e.kind(), e);
+        }
+        return e;
+    }
+
+    /** «Уже вошёл» — с меткой и сроком, если платформа их назвала. */
+    static String alreadyText(Json.Node key) {
+        String label = key.get("label").text();
+        String until = day(key.get("expiresAt").text());
+        boolean named = label != null && !label.isBlank();
+        if (until != null) {
+            return named ? Msg.t("login.already.key", label.strip(), until) : Msg.t("login.already.until", until);
+        }
+        return named ? Msg.t("login.already.label", label.strip()) : Msg.t("login.already.plain");
+    }
+
+    private static String day(String instant) {
+        if (instant == null || instant.isBlank()) {
+            return null;
+        }
+        try {
+            return DAY.format(Instant.parse(instant.trim()).atZone(ZoneId.systemDefault()));
+        } catch (DateTimeParseException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Прежний ключ этого компьютера заменён — погасить его на платформе.
+     * Он уже не действовал (401) — молча; не вышло — предупредить: новый
+     * ключ сохранён и работает, прежний человек отзовёт в настройках.
+     */
+    private static void revokePrevious(Context context, String previous, String key) {
+        if (previous == null || previous.equals(key)) {
+            return;
+        }
+        try (ApiClient api = context.withToken(previous)) {
+            api.send("DELETE", null, ApiClient.DEFAULT_TIMEOUT, "auth", "token");
+            context.console().success(Msg.t("login.replaced"));
+        } catch (CliException e) {
+            if (e.status() != 401) {
+                context.console().warn(Msg.t("login.revoke.failed", firstLine(e.getMessage())));
+            }
+        }
+    }
+
+    /** Спросить почту и пароль, обменять их на ключ — с номером и именем этого компьютера. */
+    private Issued exchange(Context context) {
         Console console = context.console();
         Input input = context.input();
         console.print(Msg.t("login.intro"));
@@ -104,9 +238,16 @@ public final class LoginCommand implements Command {
             }
             // ⚠️ Формат почты на клиенте НЕ проверяется: правила живут на
             // платформе, и второй их экземпляр здесь однажды разойдётся с первым.
-            String body = Json.object("email", email.trim(), "password", new String(password));
+            Map<String, Object> machine = new LinkedHashMap<>();
+            machine.put("id", Machine.id(context.home()));
+            machine.put("name", Machine.name(context.env()));
+            Map<String, Object> request = new LinkedHashMap<>();
+            request.put("email", email.trim());
+            request.put("password", new String(password));
+            request.put("machine", machine);
             try (ApiClient api = context.anonymous()) {
-                return extractKey(api.post(body, ApiClient.DEFAULT_TIMEOUT, "auth", "token").body());
+                Json.Node answer = api.post(Json.write(request), ApiClient.DEFAULT_TIMEOUT, "auth", "token").body();
+                return new Issued(extractKey(answer), Math.max(0, answer.get("replaced").asLong(0)));
             } catch (CliException e) {
                 throw explain(e);
             }
