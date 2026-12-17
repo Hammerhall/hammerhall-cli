@@ -79,6 +79,11 @@ public final class Context {
         return home;
     }
 
+    /** Окружение процесса — в тесте подставное. */
+    public Map<String, String> env() {
+        return env;
+    }
+
     /** Каталог, из которого запущена команда: относительные пути — от него. */
     public Path workDir() {
         return workDir;

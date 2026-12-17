@@ -233,6 +233,10 @@ public final class ApiClient implements AutoCloseable {
             case 400 -> new CliException(Msg.t("api.bad", orNone(explained)), status);
             case 401 -> new CliException(Msg.t("api.unauthorized"), status);
             case 403 -> new CliException(Msg.t("api.forbidden", orNone(explained)), status);
+            // 409 — состояние, которое платформа объясняет сама (предел ключей: «Ключей 5 из 5 — …»):
+            // её слова — как есть, без «Платформа ответила 409» (0.3.0, доска 32).
+            case 409 -> new CliException(message != null ? message
+                    : Msg.t("api.status", status, orNone(explained)), status);
             case 404 -> new CliException(explained != null
                     ? Msg.t("api.notfound", explained)
                     : Msg.t("api.notfound.path", response.uri().getPath()), status);
