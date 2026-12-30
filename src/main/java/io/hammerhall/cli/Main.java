@@ -1,6 +1,7 @@
 package io.hammerhall.cli;
 
 import io.hammerhall.cli.command.Command;
+import io.hammerhall.cli.command.ForgesCommand;
 import io.hammerhall.cli.command.LoginCommand;
 import io.hammerhall.cli.command.LogoutCommand;
 import io.hammerhall.cli.command.ProfileCommand;
@@ -39,7 +40,7 @@ public final class Main {
 
     private static final List<Command> COMMANDS = List.of(
             new LoginCommand(), new LogoutCommand(), new PullCommand(), new SubmitCommand(),
-            new ProfileCommand(), new VersionCommand());
+            new ProfileCommand(), new ForgesCommand(), new VersionCommand());
 
     private static final Map<String, Command> BY_NAME = new LinkedHashMap<>();
 
